@@ -30,6 +30,8 @@ import csv
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+import time
+
 def read_training_history_csv(path: Path) -> dict[str, list[float]]:
     if not path.exists():
         raise FileNotFoundError(f"training_history.csv not found: {path}")
@@ -63,7 +65,7 @@ def plot_training_curves(cols: dict[str, list[float]], out_dir: Path) -> None:
     if "epoch" in cols and len(cols["epoch"]) > 0:
         x = np.asarray(cols["epoch"], dtype=np.float64) + 1.0
     else:
-        n = len(cols.get("loss", cols.get("accuracy", [])))
+        n = len(cols.get("loss", cols.get("accuracy", cols.get("acc", []))))
         x = np.arange(1, n + 1, dtype=np.float64)
 
     # Loss
@@ -81,12 +83,15 @@ def plot_training_curves(cols: dict[str, list[float]], out_dir: Path) -> None:
         plt.savefig(out_dir / "curve_loss.png", dpi=150)
         plt.close()
 
-    # Accuracy
-    if "accuracy" in cols and len(cols["accuracy"]) > 0:
+    # Accuracy (兼容 accuracy/acc)
+    acc_key = "accuracy" if ("accuracy" in cols and len(cols["accuracy"]) > 0) else ("acc" if ("acc" in cols and len(cols["acc"]) > 0) else None)
+    if acc_key is not None:
+        val_acc_key = "val_accuracy" if "val_accuracy" in cols else ("val_acc" if "val_acc" in cols else None)
+
         plt.figure(figsize=(8, 5))
-        plt.plot(x, cols["accuracy"], label="train_accuracy")
-        if "val_accuracy" in cols and len(cols["val_accuracy"]) == len(cols["accuracy"]):
-            plt.plot(x, cols["val_accuracy"], label="val_accuracy")
+        plt.plot(x, cols[acc_key], label="train_accuracy")
+        if val_acc_key and len(cols.get(val_acc_key, [])) == len(cols[acc_key]):
+            plt.plot(x, cols[val_acc_key], label="val_accuracy")
         plt.xlabel("Epoch")
         plt.ylabel("Accuracy")
         plt.title("Training / Validation Accuracy")
@@ -223,6 +228,9 @@ if not USE_CACHE_STREAMING:
 cache_dir = results_dir / "cache_npz"
 cache_dir.mkdir(parents=True, exist_ok=True)
 
+# 缓存写盘策略：压缩更省空间但更慢；不压缩更快
+CACHE_COMPRESS = False
+
 print("\n2. Caching epochs to disk (per PSG file)...")
 total_duration = 0.0
 total_epoch_count = 0
@@ -230,18 +238,39 @@ label_list_for_weights = []
 
 cached_npz_files = []
 
+needed_chs = ["EEG Fpz-Cz", "EEG Pz-Oz", "EOG horizontal", "EMG submental"]
+
 for psg_file, hypno_file in file_pairs:
-    raw = mne.io.read_raw_edf(psg_file, preload=True, verbose=False)
+    t0 = time.perf_counter()
+
+    out_npz = cache_dir / f"{psg_file.stem}.npz"
+    if out_npz.exists():
+        # 直接复用缓存，避免重复准备数据
+        cached_npz_files.append(out_npz)
+        with np.load(out_npz) as d:
+            labels = d["labels"].astype(np.int32)
+        total_epoch_count += int(labels.shape[0])
+        label_list_for_weights.append(labels)
+
+        dt = time.perf_counter() - t0
+        print(f"   {psg_file.name}: cache hit, epochs={labels.shape[0]}, {dt:.2f}s")
+        continue
+
+    raw = mne.io.read_raw_edf(
+        psg_file,
+        preload=True,
+        verbose=False,
+        include=needed_chs,   # 只读需要的通道，显著减少 IO/解码成本
+    )
     annot = mne.read_annotations(hypno_file)
 
-    eeg_fpz_cz = raw.get_data(picks='EEG Fpz-Cz')[0]
-    eeg_pz_oz = raw.get_data(picks='EEG Pz-Oz')[0]
-    eog = raw.get_data(picks='EOG horizontal')[0]
-    emg = raw.get_data(picks='EMG submental')[0]
+    eeg_fpz_cz = raw.get_data(picks="EEG Fpz-Cz")[0]
+    eeg_pz_oz = raw.get_data(picks="EEG Pz-Oz")[0]
+    eog = raw.get_data(picks="EOG horizontal")[0]
+    emg = raw.get_data(picks="EMG submental")[0]
 
     duration_hr = len(eeg_fpz_cz) / SAMPLING_FREQ / 3600
     total_duration += duration_hr
-    print(f"   {psg_file.name}: {duration_hr:.2f} hours")
 
     eeg_epochs = []
     eog_epochs = []
@@ -275,14 +304,11 @@ for psg_file, hypno_file in file_pairs:
         gc.collect()
         continue
 
-    out_npz = cache_dir / f"{psg_file.stem}.npz"
-    np.savez_compressed(
-        out_npz,
-        eeg=eeg_epochs,
-        eog=eog_epochs,
-        emg=emg_epochs,
-        labels=labels
-    )
+    if CACHE_COMPRESS:
+        np.savez_compressed(out_npz, eeg=eeg_epochs, eog=eog_epochs, emg=emg_epochs, labels=labels)
+    else:
+        np.savez(out_npz, eeg=eeg_epochs, eog=eog_epochs, emg=emg_epochs, labels=labels)
+
     cached_npz_files.append(out_npz)
     total_epoch_count += len(labels)
     label_list_for_weights.append(labels)
@@ -290,6 +316,9 @@ for psg_file, hypno_file in file_pairs:
     # 释放大对象，避免累积
     del raw, eeg_epochs, eog_epochs, emg_epochs, labels
     gc.collect()
+
+    dt = time.perf_counter() - t0
+    print(f"   {psg_file.name}: cached -> {out_npz.name}, {dt:.2f}s")
 
 label_all = np.concatenate(label_list_for_weights, axis=0) if label_list_for_weights else np.array([], dtype=np.int32)
 
@@ -439,6 +468,24 @@ model = build_model(num_classes=NUM_CLASSES, epoch_length=EPOCH_LENGTH_SAMPLES)
 print("\nModel Summary:")
 model.summary()
 
+class LogLearningRate(keras.callbacks.Callback):
+    """把当前学习率写入 logs，便于 CSVLogger 记录并画 lr 曲线。"""
+    def on_epoch_end(self, epoch, logs=None):
+        if logs is None:
+            logs = {}
+        opt = self.model.optimizer
+        try:
+            lr_obj = opt.learning_rate
+            # schedule
+            if isinstance(lr_obj, tf.keras.optimizers.schedules.LearningRateSchedule):
+                lr_val = float(lr_obj(opt.iterations).numpy())
+            else:
+                lr_val = float(tf.keras.backend.get_value(lr_obj))
+            logs["lr"] = lr_val
+        except Exception:
+            # 忽略学习率读取失败，不影响训练
+            pass
+
 callbacks = [
     keras.callbacks.ModelCheckpoint(
         str(model_dir / 'best_model.keras'),
@@ -460,6 +507,7 @@ callbacks = [
         min_lr=1e-6,
         verbose=1
     ),
+    LogLearningRate(),
     keras.callbacks.CSVLogger(str(results_dir / 'training_history.csv'))
 ]
 
@@ -475,9 +523,11 @@ history = model.fit(
     verbose=1
 )
 
-# 训练结束后保存训练曲线
+# 训练结束后保存训练曲线（从 CSV 读，而不是直接传 history 对象）
 plots_dir = results_dir / "plots"
-plot_training_curves(history, plots_dir)
+history_csv = results_dir / "training_history.csv"
+cols = read_training_history_csv(history_csv)
+plot_training_curves(cols, plots_dir)
 print(f"   Training curves saved to: {plots_dir}")
 
 model.save(model_dir / 'final_model.keras')
